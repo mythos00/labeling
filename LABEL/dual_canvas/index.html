@@ -1,0 +1,145 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+html,body{margin:0;padding:0;background:transparent;font-family:Arial,sans-serif;color:#222}
+#wrap{width:100%;height:auto;overflow:visible}
+#panels{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start}
+.panel{min-width:0}
+h3{margin:4px 0 8px;font-size:17px}
+.viewport{position:relative;width:100%;height:auto;overflow:visible;background:transparent;border:0;border-radius:0}
+.stage{position:relative;margin:0 auto;transform-origin:top left}
+canvas{position:absolute;left:0;top:0;display:block}
+.base{z-index:1}
+.overlay{z-index:2;pointer-events:none}
+.cursor{z-index:3;pointer-events:none}
+.hint{font-size:12px;color:#666;margin:6px 0}
+</style>
+</head>
+<body>
+<div id="wrap"><div id="panels">
+ <div class="panel"><h3>BEFORE</h3><div class="viewport" id="vb"><div class="stage" id="sb">
+ <canvas class="base" id="bb"></canvas><canvas class="overlay" id="ob"></canvas><canvas class="cursor" id="cb"></canvas>
+ </div></div><div class="hint">Annotasiya AFTER-dən sinxron görünür</div></div>
+ <div class="panel"><h3>AFTER — burada çək</h3><div class="viewport" id="va"><div class="stage" id="sa">
+ <canvas class="base" id="ba"></canvas><canvas class="overlay" id="oa"></canvas><canvas class="cursor" id="ca"></canvas>
+ </div></div><div class="hint">Brush / Eraser / Polygon</div></div>
+</div></div>
+<script>
+const send=(value)=>window.parent.postMessage({isStreamlitMessage:true,type:"streamlit:setComponentValue",value},"*");
+const setHeight=(height)=>window.parent.postMessage({isStreamlitMessage:true,type:"streamlit:setFrameHeight",height},"*");
+let args={}, strokes=[], drawing=false, current=null, polygonPts=[];
+const ids=["bb","ob","cb","ba","oa","ca"];
+const el=id=>document.getElementById(id);
+function imgFromB64(b64){return new Promise((resolve,reject)=>{let im=new Image();im.onload=()=>resolve(im);im.onerror=reject;im.src="data:image/png;base64,"+b64;});}
+function dims(){return {w:el("bb").width,h:el("bb").height};}
+function setupCanvas(id,w,h){let c=el(id);c.width=w;c.height=h;c.style.width=w+"px";c.style.height=h+"px";}
+function fitStage(stage, viewport, w,h, zoom){
+ const s=zoom/100, width=w*s,height=h*s;
+ stage.style.width=width+"px";stage.style.height=height+"px";
+ stage.style.transform="none";
+ for(const c of stage.querySelectorAll("canvas")){c.style.width=width+"px";c.style.height=height+"px";}
+}
+function drawBase(canvas,img){let c=el(canvas),x=c.getContext("2d");x.clearRect(0,0,c.width,c.height);x.drawImage(img,0,0,c.width,c.height);}
+function drawOverlay(canvas){
+ let c=el(canvas),x=c.getContext("2d"),{w,h}=dims();x.clearRect(0,0,w,h);
+ const pal=args.palette||{};
+ // Hər sinif üçün ayrıca maska: üst-üstə düşən fırça izləri rəngi tündləşdirmir.
+ const classIds=[...new Set(strokes.filter(s=>!s.erase).map(s=>String(s.class_id??0)))];
+ const masks={};
+ for(const id of classIds){masks[id]=document.createElement('canvas');masks[id].width=w;masks[id].height=h;}
+ for(const s of strokes){
+   const pts=s.points||[];if(!pts.length)continue;
+   const idsToDraw=s.erase?Object.keys(masks):[String(s.class_id??0)];
+   for(const id of idsToDraw){
+     if(!masks[id]){masks[id]=document.createElement('canvas');masks[id].width=w;masks[id].height=h;}
+     const m=masks[id],mx=m.getContext('2d');
+     mx.save();mx.lineCap='round';mx.lineJoin='round';mx.lineWidth=s.size||12;
+     mx.globalCompositeOperation=s.erase?'destination-out':'source-over';
+     mx.strokeStyle='rgba(255,255,255,1)';mx.fillStyle='rgba(255,255,255,1)';
+     const p=pts.map(q=>[q[0]*w,q[1]*h]);
+     if(s.mode==='polygon'&&p.length>=3){mx.beginPath();mx.moveTo(...p[0]);for(let i=1;i<p.length;i++)mx.lineTo(...p[i]);mx.closePath();mx.fill();}
+     else if(p.length===1){mx.beginPath();mx.arc(p[0][0],p[0][1],(s.size||12)/2,0,Math.PI*2);mx.fill();}
+     else {mx.beginPath();mx.moveTo(...p[0]);for(let i=1;i<p.length;i++)mx.lineTo(...p[i]);mx.stroke();}
+     mx.restore();
+   }
+ }
+ // Maskanı bir dəfə rənglə və sabit şəffaflıqla görüntünün üzərinə qoy.
+ for(const id of Object.keys(masks)){
+   const col=pal[id]||[255,55,55];
+   const tint=document.createElement('canvas');tint.width=w;tint.height=h;
+   const tx=tint.getContext('2d');tx.drawImage(masks[id],0,0);
+   tx.globalCompositeOperation='source-in';tx.fillStyle=`rgb(${col[0]},${col[1]},${col[2]})`;tx.fillRect(0,0,w,h);
+   x.save();x.globalAlpha=(args.overlay_opacity??0.42);x.drawImage(tint,0,0);x.restore();
+ }
+}
+function drawCursor(canvas,point){
+ let c=el(canvas),x=c.getContext("2d");x.clearRect(0,0,c.width,c.height);if(!point)return;
+ const {w,h}=dims(),px=point[0]*w,py=point[1]*h;
+ x.beginPath();x.arc(px,py,Math.max(2,(args.brush_size||14)/2),0,Math.PI*2);
+ x.strokeStyle="#ffffff";x.lineWidth=3;x.stroke();x.strokeStyle="#111";x.lineWidth=1;x.stroke();
+}
+function pointFor(ev,canvas){
+ const r=el(canvas).getBoundingClientRect();const {w,h}=dims();
+ return [Math.max(0,Math.min(1,(ev.clientX-r.left)/r.width)),Math.max(0,Math.min(1,(ev.clientY-r.top)/r.height))];
+}
+function syncCursor(p){drawCursor("cb",p);drawCursor("ca",p);}
+function commit(){
+ if(!current)return;
+ if(current.mode==="polygon"&&current.points.length<3){current=null;return;}
+ strokes.push(current);current=null;drawOverlay("ob");drawOverlay("oa");
+ send({strokes}); 
+}
+function redraw(){
+ if(!args.before_image||!args.after_image)return;
+ Promise.all([imgFromB64(args.before_image),imgFromB64(args.after_image)]).then(([bi,ai])=>{
+   const w=bi.naturalWidth,h=bi.naturalHeight;
+   setupCanvas("bb",w,h);setupCanvas("ob",w,h);setupCanvas("cb",w,h);
+   setupCanvas("ba",w,h);setupCanvas("oa",w,h);setupCanvas("ca",w,h);
+   drawBase("bb",bi);drawBase("ba",ai);
+   fitStage(el("sb"),el("vb"),w,h,args.zoom||35);fitStage(el("sa"),el("va"),w,h,args.zoom||35);
+   drawOverlay("ob");drawOverlay("oa");setHeight(Math.ceil(h*(args.zoom||35)/100)+90);
+ });
+}
+function handleDown(ev){
+ ev.preventDefault();const p=pointFor(ev,"ba");drawing=true;
+ const mode=args.tool==="polygon"?"polygon":"brush";
+ if(mode==="polygon"){
+   if(!current)current={mode:"polygon",points:[],size:args.brush_size,class_id:args.class_id,erase:false};
+   current.points.push(p);drawCursor("ca",p);drawCursor("cb",p);
+ }else{
+   current={mode:"brush",points:[p],size:args.brush_size,class_id:args.class_id,erase:args.tool==="eraser"};
+   drawOverlay("oa");drawOverlay("ob");drawCursor("ca",p);drawCursor("cb",p);
+ }
+}
+function handleMove(ev){
+ const p=pointFor(ev,"ba");syncCursor(p);
+ if(drawing&&current&&current.mode!=="polygon"){
+   current.points.push(p);
+   const temp=strokes.concat([current]);
+   const old=strokes;strokes=temp;drawOverlay("oa");drawOverlay("ob");strokes=old;
+ }
+}
+function handleUp(ev){
+ if(!drawing)return;drawing=false;
+ if(current&&current.mode!=="polygon")commit();
+}
+el("ba").addEventListener("pointerdown",handleDown);
+el("ba").addEventListener("pointermove",handleMove);
+el("ba").addEventListener("pointerup",handleUp);
+el("ba").addEventListener("pointerleave",()=>{if(!drawing){drawCursor("ca",null);drawCursor("cb",null);}});
+el("ba").addEventListener("dblclick",()=>{if(current&&current.mode==="polygon")commit();});
+el("ba").style.touchAction="none";
+window.addEventListener("keydown",e=>{if(e.key==="Enter"&&current&&current.mode==="polygon")commit();if(e.key==="Escape"&&current){current=null;drawing=false;drawOverlay("oa");drawOverlay("ob");}});
+window.addEventListener("message",async(event)=>{
+ const d=event.data||{};
+ if(d.type==="streamlit:render"){
+   args=d.args||{};
+   if(Array.isArray(args.strokes))strokes=args.strokes;
+   redraw();
+ }
+});
+window.parent.postMessage({isStreamlitMessage:true,type:"streamlit:componentReady",apiVersion:1},"*");
+</script>
+</body></html>
