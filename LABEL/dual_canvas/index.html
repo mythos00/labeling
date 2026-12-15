@@ -29,7 +29,7 @@ canvas{position:absolute;left:0;top:0;display:block}
 <script>
 const send=(value)=>window.parent.postMessage({isStreamlitMessage:true,type:"streamlit:setComponentValue",value},"*");
 const setHeight=(height)=>window.parent.postMessage({isStreamlitMessage:true,type:"streamlit:setFrameHeight",height},"*");
-let args={}, strokes=[], drawing=false, current=null, polygonPts=[];
+let args={}, strokes=[], drawing=false, current=null, activePairKey=null, activeTool=null;
 const ids=["bb","ob","cb","ba","oa","ca"];
 const el=id=>document.getElementById(id);
 function imgFromB64(b64){return new Promise((resolve,reject)=>{let im=new Image();im.onload=()=>resolve(im);im.onerror=reject;im.src="data:image/png;base64,"+b64;});}
@@ -73,6 +73,20 @@ function drawOverlay(canvas){
    tx.globalCompositeOperation='source-in';tx.fillStyle=`rgb(${col[0]},${col[1]},${col[2]})`;tx.fillRect(0,0,w,h);
    x.save();x.globalAlpha=(args.overlay_opacity??0.42);x.drawImage(tint,0,0);x.restore();
  }
+ drawPolygonGuide(canvas);
+}
+function drawPolygonGuide(canvas){
+ if(!current || current.mode!=="polygon" || !current.points.length)return;
+ const c=el(canvas),x=c.getContext("2d"),{w,h}=dims();
+ const pts=current.points.map(q=>[q[0]*w,q[1]*h]);
+ x.save();x.lineWidth=2.5;x.strokeStyle="#ffffff";x.fillStyle="#ffcc00";
+ x.lineJoin="round";x.lineCap="round";x.setLineDash([7,4]);
+ x.beginPath();x.moveTo(pts[0][0],pts[0][1]);
+ for(let i=1;i<pts.length;i++)x.lineTo(pts[i][0],pts[i][1]);
+ if(current.previewPoint)x.lineTo(current.previewPoint[0]*w,current.previewPoint[1]*h);
+ x.stroke();x.setLineDash([]);
+ for(const p of pts){x.beginPath();x.arc(p[0],p[1],5,0,Math.PI*2);x.fill();x.strokeStyle="#222";x.lineWidth=1;x.stroke();}
+ x.restore();
 }
 function drawCursor(canvas,point){
  let c=el(canvas),x=c.getContext("2d");x.clearRect(0,0,c.width,c.height);if(!point)return;
@@ -87,9 +101,15 @@ function pointFor(ev,canvas){
 function syncCursor(p){drawCursor("cb",p);drawCursor("ca",p);}
 function commit(){
  if(!current)return;
- if(current.mode==="polygon"&&current.points.length<3){current=null;return;}
- strokes.push(current);current=null;drawOverlay("ob");drawOverlay("oa");
- send({strokes}); 
+ if(current.mode==="polygon" && current.points.length<3){current=null;drawOverlay("ob");drawOverlay("oa");return;}
+ strokes.push(current);
+ current=null;
+ drawOverlay("ob");drawOverlay("oa");
+ send({strokes:strokes});
+}
+function cancelCurrent(){
+ current=null;drawing=false;
+ drawOverlay("ob");drawOverlay("oa");
 }
 function redraw(){
  if(!args.before_image||!args.after_image)return;
@@ -98,44 +118,89 @@ function redraw(){
    setupCanvas("bb",w,h);setupCanvas("ob",w,h);setupCanvas("cb",w,h);
    setupCanvas("ba",w,h);setupCanvas("oa",w,h);setupCanvas("ca",w,h);
    drawBase("bb",bi);drawBase("ba",ai);
-   fitStage(el("sb"),el("vb"),w,h,args.zoom||35);fitStage(el("sa"),el("va"),w,h,args.zoom||35);
-   drawOverlay("ob");drawOverlay("oa");setHeight(Math.ceil(h*(args.zoom||35)/100)+90);
+   fitStage(el("sb"),el("vb"),w,h,args.zoom||35);
+   fitStage(el("sa"),el("va"),w,h,args.zoom||35);
+   drawOverlay("ob");drawOverlay("oa");
+   setHeight(Math.ceil(h*(args.zoom||35)/100)+90);
  });
 }
 function handleDown(ev){
- ev.preventDefault();const p=pointFor(ev,"ba");drawing=true;
- const mode=args.tool==="polygon"?"polygon":"brush";
- if(mode==="polygon"){
-   if(!current)current={mode:"polygon",points:[],size:args.brush_size,class_id:args.class_id,erase:false};
-   current.points.push(p);drawCursor("ca",p);drawCursor("cb",p);
- }else{
-   current={mode:"brush",points:[p],size:args.brush_size,class_id:args.class_id,erase:args.tool==="eraser"};
-   drawOverlay("oa");drawOverlay("ob");drawCursor("ca",p);drawCursor("cb",p);
+ if(ev.button!==undefined && ev.button!==0)return;
+ ev.preventDefault();
+ const p=pointFor(ev,"ba");
+ if(args.tool==="polygon"){
+   drawing=false;
+   if(!current || current.mode!=="polygon"){
+     current={mode:"polygon",points:[],size:args.brush_size||14,class_id:args.class_id||1,erase:false};
+   }
+   const pts=current.points;
+   if(pts.length>=3){
+     const dx=(p[0]-pts[0][0])*dims().w;
+     const dy=(p[1]-pts[0][1])*dims().h;
+     if(Math.hypot(dx,dy)<=Math.max(12,(args.brush_size||14))){
+       commit();return;
+     }
+   }
+   pts.push(p);
+   current.previewPoint=p;
+   drawOverlay("oa");drawOverlay("ob");
+   drawCursor("ca",p);drawCursor("cb",p);
+   return;
  }
+ drawing=true;
+ current={mode:"brush",points:[p],size:args.brush_size||14,class_id:args.class_id||1,erase:args.tool==="eraser"};
+ if(el("ba").setPointerCapture)el("ba").setPointerCapture(ev.pointerId);
+ drawCursor("ca",p);drawCursor("cb",p);
 }
 function handleMove(ev){
- const p=pointFor(ev,"ba");syncCursor(p);
- if(drawing&&current&&current.mode!=="polygon"){
+ const p=pointFor(ev,"ba");
+ syncCursor(p);
+ if(current && current.mode==="polygon"){
+   current.previewPoint=p;
+   drawOverlay("oa");drawOverlay("ob");
+ }
+ if(drawing && current && current.mode!=="polygon"){
    current.points.push(p);
-   const temp=strokes.concat([current]);
-   const old=strokes;strokes=temp;drawOverlay("oa");drawOverlay("ob");strokes=old;
+   const old=strokes;
+   strokes=old.concat([current]);
+   drawOverlay("oa");drawOverlay("ob");
+   strokes=old;
  }
 }
 function handleUp(ev){
- if(!drawing)return;drawing=false;
- if(current&&current.mode!=="polygon")commit();
+ if(!drawing)return;
+ drawing=false;
+ if(current && current.mode!=="polygon")commit();
 }
-el("ba").addEventListener("pointerdown",handleDown);
-el("ba").addEventListener("pointermove",handleMove);
-el("ba").addEventListener("pointerup",handleUp);
-el("ba").addEventListener("pointerleave",()=>{if(!drawing){drawCursor("ca",null);drawCursor("cb",null);}});
-el("ba").addEventListener("dblclick",()=>{if(current&&current.mode==="polygon")commit();});
-el("ba").style.touchAction="none";
-window.addEventListener("keydown",e=>{if(e.key==="Enter"&&current&&current.mode==="polygon")commit();if(e.key==="Escape"&&current){current=null;drawing=false;drawOverlay("oa");drawOverlay("ob");}});
+const drawingCanvas=el("ba");
+drawingCanvas.style.touchAction="none";
+drawingCanvas.addEventListener("pointerdown",handleDown);
+drawingCanvas.addEventListener("pointermove",handleMove);
+drawingCanvas.addEventListener("pointerup",handleUp);
+drawingCanvas.addEventListener("pointercancel",handleUp);
+drawingCanvas.addEventListener("dblclick",ev=>{
+ if(args.tool==="polygon" && current && current.mode==="polygon"){
+   ev.preventDefault();commit();
+ }
+});
+window.addEventListener("keydown",e=>{
+ if(e.key==="Enter" && current && current.mode==="polygon"){e.preventDefault();commit();}
+ if(e.key==="Escape" && current){e.preventDefault();cancelCurrent();}
+});
 window.addEventListener("message",async(event)=>{
  const d=event.data||{};
  if(d.type==="streamlit:render"){
-   args=d.args||{};
+   const next=d.args||{};
+   const pairKey=String(next.pair_key||"");
+   if(pairKey!==activePairKey){
+     activePairKey=pairKey;
+     strokes=[];
+     current=null;
+     drawing=false;
+   }
+   if(activeTool!==null && next.tool!==activeTool && current && current.mode==="polygon") cancelCurrent();
+   activeTool=next.tool;
+   args=next;
    if(Array.isArray(args.strokes))strokes=args.strokes;
    redraw();
  }
