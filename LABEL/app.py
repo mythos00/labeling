@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import tempfile
@@ -196,7 +197,18 @@ if not before_file or not after_file:
     st.info("Başlamaq üçün həm BEFORE, həm də AFTER TIFF faylını yüklə.")
     st.stop()
 
-sig = (before_file.name, before_file.size, after_file.name, after_file.size)
+before_bytes = before_file.getvalue()
+after_bytes = after_file.getvalue()
+before_digest = hashlib.sha256(before_bytes).hexdigest()
+after_digest = hashlib.sha256(after_bytes).hexdigest()
+sig = (before_file.name, before_digest, after_file.name, after_digest)
+
+if st.session_state.get("pair_sig") != sig:
+    st.session_state["strokes"] = []
+    st.session_state["history"] = []
+    st.session_state["redo"] = []
+    st.session_state.pop("dual_canvas_result", None)
+
 st.session_state.before_file_name = before_file.name
 st.session_state.after_file_name = after_file.name
 if st.session_state.get("pair_sig") != sig or run_align:
@@ -204,7 +216,7 @@ if st.session_state.get("pair_sig") != sig or run_align:
     for f in (before_file, after_file):
         suffix = Path(f.name).suffix or ".tif"
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as t:
-            t.write(f.getvalue())
+            t.write(before_bytes if f is before_file else after_bytes)
             tmp_paths.append(t.name)
     try:
         before_rgb, before_profile, before_shape, before_preview_shape, before_tf, before_crs = to_rgb_preview(tmp_paths[0])
@@ -303,13 +315,14 @@ component_result = dual_canvas(
     before_image=before_png,
     after_image=after_png,
     strokes=st.session_state.strokes,
+    pair_key=f"{before_digest}:{after_digest}",
     zoom=zoom,
     tool=tool.lower(),
     class_id=int(class_id),
     brush_size=int(brush_size),
     palette={str(k): list(v) for k, v in PALETTE.items()},
     height=760,
-    key="dual_canvas",
+    key=f"dual_canvas_{before_digest[:12]}_{after_digest[:12]}",
     default=None,
 )
 
