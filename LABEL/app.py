@@ -15,7 +15,6 @@ from PIL import Image
 from rasterio.enums import Resampling, ColorInterp
 from rasterio.io import MemoryFile
 from rasterio.transform import Affine
-from scipy.ndimage import gaussian_filter
 
 st.set_page_config(page_title="Before / After TIFF Annotator", layout="wide")
 
@@ -31,9 +30,6 @@ PALETTE = {
 }
 ALPHA = 105
 MAX_SIDE = 1800
-EPS = 1e-6
-SCALES = (16, 32, 64)
-MAX_SHIFT = 160
 
 
 def to_rgb_preview(path: str, max_side: int = MAX_SIDE):
@@ -58,61 +54,6 @@ def to_rgb_preview(path: str, max_side: int = MAX_SIDE):
                     chans.append(np.clip((band - lo) / max(hi - lo, 1e-6) * 255, 0, 255).astype(np.uint8))
             rgb = np.stack(chans, axis=-1)
         return rgb, src.profile.copy(), (src.height, src.width), (h, w), src.transform, src.crs
-
-
-def luminance(a):
-    return .2126*a[..., 0] + .7152*a[..., 1] + .0722*a[..., 2]
-
-
-def foliage(a):
-    return (a[..., 1] - a[..., 2]) / (a[..., 1] + a[..., 2] + EPS)
-
-
-def local_norm(x, sigma):
-    m = gaussian_filter(x, sigma)
-    d = x - m
-    return d / (np.sqrt(gaussian_filter(d*d, sigma)) + 1e-3)
-
-
-def corr_surface(a, b, max_shift):
-    a = a - a.mean()
-    b = b - b.mean()
-    cc = np.fft.irfft2(np.fft.rfft2(a) * np.conj(np.fft.rfft2(b)), s=a.shape)
-    cc = np.fft.fftshift(cc) / (a.size * a.std() * b.std() + EPS)
-    cy, cx = np.array(cc.shape)//2
-    return cc[cy-max_shift:cy+max_shift+1, cx-max_shift:cx+max_shift+1]
-
-
-def estimate_shift(a, b, max_shift=MAX_SHIFT):
-    total, votes = None, []
-    for channel in (luminance, foliage):
-        ca, cb = channel(a), channel(b)
-        for sigma in SCALES:
-            na = local_norm(gaussian_filter(ca, sigma/3), sigma)
-            nb = local_norm(gaussian_filter(cb, sigma/3), sigma)
-            surf = corr_surface(na, nb, max_shift)
-            iy, ix = np.unravel_index(np.argmax(surf), surf.shape)
-            votes.append((iy-max_shift, ix-max_shift))
-            total = surf.copy() if total is None else total + surf
-    iy, ix = np.unravel_index(np.argmax(total), total.shape)
-    dy, dx = int(iy-max_shift), int(ix-max_shift)
-    peak = float(total[iy, ix] / len(votes))
-    v = np.asarray(votes, dtype=float)
-    spread = float(np.median(np.hypot(v[:, 0]-dy, v[:, 1]-dx)))
-    return (dy, dx), peak, spread
-
-
-def shift_image(arr, dy, dx):
-    h, w = arr.shape[:2]
-    out = np.zeros_like(arr)
-    ys = slice(max(0, -dy), min(h, h-dy))
-    yd = slice(max(0, dy), min(h, h+dy))
-    xs = slice(max(0, -dx), min(w, w-dx))
-    xd = slice(max(0, dx), min(w, w+dx))
-    out[yd, xd] = arr[ys, xs]
-    valid = np.zeros((h, w), bool)
-    valid[yd, xd] = True
-    return out, valid
 
 
 def encode_png(rgb):
@@ -178,7 +119,7 @@ def composite(rgb, mask):
 
 
 st.title("Before / After — TIFF Annotator")
-st.caption("Auto Align • ortaq Zoom • sinxron annotasiya • canlı mouse göstəricisi")
+st.caption("Sinxron annotasiya • ortaq Zoom • canlı mouse göstəricisi")
 
 with st.sidebar:
     st.header("1. TIFF faylları")
@@ -190,8 +131,6 @@ with st.sidebar:
     class_id = st.selectbox("Sinif", list(PALETTE), format_func=lambda x: f"Class {x}")
     brush_size = st.slider("Brush ölçüsü", 1, 80, 14)
     zoom = st.slider("Ortaq Zoom", 25, 200, 35, 5)
-    auto_align = st.checkbox("Auto Align (ilk yükləmədə)", value=True)
-    run_align = st.button("Alignment-i yenidən hesabla", use_container_width=True)
 
 if not before_file or not after_file:
     st.info("Başlamaq üçün həm BEFORE, həm də AFTER TIFF faylını yüklə.")
@@ -211,7 +150,7 @@ if st.session_state.get("pair_sig") != sig:
 
 st.session_state.before_file_name = before_file.name
 st.session_state.after_file_name = after_file.name
-if st.session_state.get("pair_sig") != sig or run_align:
+if st.session_state.get("pair_sig") != sig:
     tmp_paths = []
     for f in (before_file, after_file):
         suffix = Path(f.name).suffix or ".tif"
@@ -229,47 +168,17 @@ if st.session_state.get("pair_sig") != sig or run_align:
             st.stop()
         if before_tf != after_tf:
             st.warning("Geotransform-lar fərqlidir. Bu V1 alignment-i eyni ölçülü, eyni gridli TIFF-lər üçün nəzərdə tutulub.")
-        if auto_align:
-            # Estimate on preview. Shift search radius and smoothing scales are reduced
-            # in proportion to preview downsampling.
-            full_w = before_shape[1]
-            ratio = before_rgb.shape[1] / full_w
-            max_shift = max(8, int(MAX_SHIFT * ratio))
-            scales = tuple(max(2, int(s * ratio)) for s in SCALES)
-            # local estimate with preview-adapted scales
-            total, votes = None, []
-            for channel in (luminance, foliage):
-                ca, cb = channel(before_rgb.astype(np.float32)/255), channel(after_rgb.astype(np.float32)/255)
-                for sigma in scales:
-                    na = local_norm(gaussian_filter(ca, max(1, sigma/3)), max(1, sigma))
-                    nb = local_norm(gaussian_filter(cb, max(1, sigma/3)), max(1, sigma))
-                    surf = corr_surface(na, nb, max_shift)
-                    iy, ix = np.unravel_index(np.argmax(surf), surf.shape)
-                    votes.append((iy-max_shift, ix-max_shift))
-                    total = surf.copy() if total is None else total + surf
-            iy, ix = np.unravel_index(np.argmax(total), total.shape)
-            dy_p, dx_p = int(iy-max_shift), int(ix-max_shift)
-            peak = float(total[iy, ix]/len(votes))
-            vv = np.asarray(votes, float)
-            spread = float(np.median(np.hypot(vv[:,0]-dy_p, vv[:,1]-dx_p)))
-        else:
-            dy_p, dx_p, peak, spread = 0, 0, 0.0, 0.0
-        aligned_after, valid = shift_image(after_rgb, dy_p, dx_p)
-        common = valid
-        ys, xs = np.where(common)
-        if len(ys) == 0:
-            st.error("AFTER və BEFORE arasında ortaq sahə tapılmadı.")
-            st.stop()
-        margin = 2
-        r0, r1 = max(0, ys.min()+margin), min(common.shape[0], ys.max()+1-margin)
-        c0, c1 = max(0, xs.min()+margin), min(common.shape[1], xs.max()+1-margin)
-        before_crop = before_rgb[r0:r1, c0:c1]
-        after_crop = aligned_after[r0:r1, c0:c1]
-        # Both exported previews use the BEFORE grid. Account for preview scale and crop.
+        # Alignment tamamilə deaktivdir: BEFORE və AFTER dəyişdirilmədən istifadə olunur.
+        # Heç bir sürüşdürmə, crop və ya avtomatik uyğunlaşdırma aparılmır.
+        dy_p, dx_p, peak, spread = 0, 0, 0.0, 0.0
+        before_crop = before_rgb
+        after_crop = after_rgb
+
+        # Export geotransform-i BEFORE-in tam piksel gridinə əsaslanır.
         full_h, full_w = before_shape
         preview_h, preview_w = before_rgb.shape[:2]
         preview_to_source = Affine.scale(full_w / preview_w, full_h / preview_h)
-        common_preview_transform = before_tf * preview_to_source * Affine.translation(c0, r0)
+        common_preview_transform = before_tf * preview_to_source
         before_export_profile = before_profile.copy()
         after_export_profile = after_profile.copy()
         before_export_profile.update(transform=common_preview_transform, crs=before_crs)
@@ -279,9 +188,8 @@ if st.session_state.get("pair_sig") != sig or run_align:
             "before_profile": before_export_profile, "after_profile": after_export_profile,
             "before_shape": before_shape, "after_shape": after_shape,
             "before_tf": before_tf, "before_crs": before_crs,
-            "shift_preview": (dy_p, dx_p), "peak": peak, "spread": spread,
-            "quality": "good" if spread <= 6 and peak >= .15 else ("fair" if spread <= 20 and peak >= .08 else "POOR"),
-            "crop": (r0, c0), "strokes": [], "history": [], "redo": [],
+            "shift_preview": (0, 0), "peak": 0.0, "spread": 0.0,
+            "quality": "disabled", "strokes": [], "history": [], "redo": [],
             "tmp_paths": tmp_paths
         })
     except Exception as e:
@@ -293,13 +201,7 @@ if st.session_state.get("pair_sig") != sig or run_align:
 if "strokes" not in st.session_state:
     st.session_state.strokes = []
 
-dy, dx = st.session_state.shift_preview
-st.info(
-    f"Alignment: dy={dy}px, dx={dx}px · peak={st.session_state.peak:.3f} · "
-    f"spread={st.session_state.spread:.1f}px · quality={st.session_state.quality}"
-)
-if st.session_state.quality == "POOR":
-    st.warning("Alignment etibarlılığı zəifdir. Crown-level analizdən əvvəl görüntüləri vizual yoxla və lazım olsa manual düzəliş et.")
+st.caption("Auto Alignment deaktivdir. BEFORE və AFTER orijinal ölçü və mövqelərində göstərilir; annotasiya eyni piksel koordinatlarında tətbiq olunur.")
 
 before_rgb = st.session_state.before_rgb
 after_rgb = st.session_state.after_rgb
